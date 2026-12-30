@@ -1,0 +1,9 @@
+{
+  "version": "0.2.11",
+  "module": "AMDFamily17.bin",
+  "sha256": "dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91",
+  "source": "https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.11",
+  "source_code": "https://github.com/namazso/PawnIO.Modules/blob/0.2.11/AMDFamily17.p",
+  "license": "LGPL-2.1-or-later",
+  "use": "read-only SMN temperature and package energy counters"
+}

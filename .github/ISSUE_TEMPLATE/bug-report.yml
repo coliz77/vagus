@@ -1,0 +1,47 @@
+name: 问题反馈 | Bug Report
+description: 反馈 Vagus 界面异常、功能报错或硬件控制问题 | Report a UI issue, hardware control failure, or crash in Vagus
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: 机型 / BIOS / 系统版本 | Laptop Model / BIOS / Windows Version
+      placeholder: Blade 16 2025 (SO6110), BIOS 2.02, Windows 11 24H2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: package
+    attributes:
+      label: 运行方式 | Package / Launch Method
+      options:
+        - Vagus-windows-x64-standalone.zip (Zero-Python Portable / 独立便携包)
+        - Vagus-windows-x64.zip (System Python 3.12 / 系统 Python 环境)
+        - Source checkout (从源码目录运行)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 | Steps to Reproduce
+      description: 描述触发问题前的操作步骤 | Describe what actions triggered the issue.
+      placeholder: |
+        1. Open Vagus...
+        2. Click...
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 实际现象与预期行为 | Actual vs Expected Behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或诊断 JSON（选填，可拖拽 .log/.json 上传）| Logs / Diagnostic JSON (Optional)
+      description: 可在 Vagus「⚙ 设置与诊断」中打开诊断日志或导出硬件诊断 JSON 并拖入此处 / Open logs or export diagnostic JSON from Settings and attach here.

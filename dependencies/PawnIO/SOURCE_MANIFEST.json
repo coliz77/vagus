@@ -1,0 +1,48 @@
+{
+  "review_date": "2026-10-21",
+  "sources": {
+    "ghelper_commit": "6a49e42121bf7e30dcf8ed5645437e62b894a699",
+    "ghelper": "https://github.com/seerge/g-helper",
+    "pawnio_setup": "https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0",
+    "pawnio_modules": "https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.11",
+    "module_source": "https://github.com/namazso/PawnIO.Modules/blob/0.2.11/RyzenSMU.p",
+    "pawnio_library_abi": "https://github.com/namazso/PawnIO/blob/master/PawnIOLib/PawnIOLib.cpp"
+  },
+  "assets": {
+    "PawnIO_setup_2.2.0.exe": {
+      "size": 3410960,
+      "sha256": "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"
+    },
+    "PawnIO_modules_0.2.11.zip": {
+      "size": 69582,
+      "sha256": "43608cb89bc84247fef1368a139013f7d043e17db6d6c8dfc9b46bf0905a81f4"
+    },
+    "RyzenSMU.bin": {
+      "size": 50764,
+      "sha256": "301d9ca397108e09f31bfbd5ac4c9bb4f352a5de68532c32db3ba7ddcde93450"
+    }
+  },
+  "installer_authenticode": {
+    "status": "Valid",
+    "subject": "E=admin@namazso.eu, CN=namazso.eu, O=namazso, L=Debrecen, C=HU",
+    "thumbprint": "F380DCC9F706E2756A5047B832FFE719E1BC35F5",
+    "timestamp_subject": "Microsoft Public RSA Time Stamping Authority",
+    "verified_without_execution": true
+  },
+  "module_signature": {
+    "format": "PawnIO module signature, not Authenticode",
+    "verification": "Pinned official-release SHA256; signature is checked by official PawnIO at module load. No module was loaded during this review."
+  },
+  "protocol": {
+    "cpu": "AMD Ryzen AI 9 HX 370 / Strix Point",
+    "codename": 31,
+    "mp1_command_register": "0x03B10928",
+    "mp1_response_register": "0x03B10978",
+    "mp1_argument_register": "0x03B10998",
+    "co_all_command": "0x4C",
+    "co_all_encoding": "0x100000 + signed curve steps (-30..0 in first implementation)",
+    "success_response": "0x01",
+    "hardware_co_readback": false,
+    "global_mutex": "Global\\Access_PCI"
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "profile_id": "razer_blade16_2025_so6110",
+      "display_name": "Razer Blade 16 (2025, RZ09-0528 / SO6110)",
+      "match": {
+        "manufacturer": ["Razer"],
+        "product_prefix": ["Blade 16"],
+        "system_sku_prefix": ["RZ09-0528"],
+        "baseboard_product": ["SO6110"],
+        "bios_version_range": ["2.00", "2.99"],
+        "dgpu_vendor": "10DE",
+        "dgpu_device_ids": ["2C58"],
+        "dgpu_subsys_ids": ["300E1A58"],
+        "dgpu_location_paths_any": ["PCIROOT(0)#PCI(0301)#PCI(0000)"],
+        "igpu_vendor": "1002"
+      },
+      "capabilities": {
+        "pnp_verified": true,
+        "cut_verified": true,
+        "power_backend": "so6110_gpio"
+      },
+      "services": {
+        "approved_stop": [
+          "NVDisplay.ContainerLocalSystem",
+          "NvContainerLocalSystem"
+        ]
+      },
+      "restart_policy": {
+        "allow_auto_restart": false,
+        "deny_exes": ["steam.exe", "obs64.exe"]
+      }
+    },
+    {
+      "profile_id": "razer_blade16_2024_so6100",
+      "display_name": "Razer Blade 16 (2024, RZ09-0510 / SO6100)",
+      "match": {
+        "manufacturer": ["Razer"],
+        "product_prefix": ["Blade 16"],
+        "system_sku_prefix": ["RZ09-0510"],
+        "baseboard_product": ["SO6100"],
+        "dgpu_vendor": "10DE",
+        "igpu_vendor": "8086"
+      },
+      "capabilities": {
+        "pnp_verified": false,
+        "pnp_reason": "当前机型正在征集只读诊断数据，暂仅支持释放独显占用（未开启仅软件停用，避免增加功耗）。",
+        "cut_verified": false,
+        "power_backend": null,
+        "cut_probe_status": "acpi_mapped_pending_live_probe"
+      },
+      "services": {
+        "approved_stop": [
+          "NVDisplay.ContainerLocalSystem",
+          "NvContainerLocalSystem"
+        ]
+      },
+      "acpi_probe": {
+        "root_port_path": "\\_SB.PC00.PEG1",
+        "root_port_adr": "0x00010000",
+        "dgpu_device": "PEGP",
+        "power_resource": "PXP",
+        "nvs_region": "GNVS",
+        "fields": {
+          "power_enable": "P1PE",
+          "power_polarity": "P1PP",
+          "reset": "P1RE",
+          "reset_polarity": "P1RP"
+        },
+        "alt_pch_path": {
+          "root_port": "\\_SB.PC00.RP01",
+          "nvs_region": "SANV",
+          "power_enable": "PWG0",
+          "reset": "HRG0"
+        },
+        "mmio_formula": "SBRG + GPCS[GGRP][0] + GPCS[GGRP][2] + GNMB * 0x10 (bit 0)"
+      }
+    },
+    {
+      "profile_id": "razer_blade16_2026_so6120",
+      "display_name": "Razer Blade 16 (2026, RZ09-0581 / SO6120)",
+      "match": {
+        "manufacturer": ["Razer"],
+        "product_prefix": ["Blade 16"],
+        "system_sku_prefix": ["RZ09-0581"],
+        "baseboard_product": ["SO6120"],
+        "dgpu_vendor": "10DE",
+        "igpu_vendor": "8086"
+      },
+      "capabilities": {
+        "pnp_verified": false,
+        "pnp_reason": "当前机型正在征集只读诊断数据，暂仅支持释放独显占用（未开启仅软件停用，避免增加功耗）。",
+        "cut_verified": false,
+        "power_backend": null,
+        "cut_probe_status": "acpi_mapped_pending_live_probe"
+      },
+      "services": {
+        "approved_stop": [
+          "NVDisplay.ContainerLocalSystem",
+          "NvContainerLocalSystem"
+        ]
+      },
+      "acpi_probe": {
+        "root_port_path": "\\_SB.PC00.RP11",
+        "root_port_adr": "0x00060002",
+        "dgpu_device": "PXSX",
+        "power_resource": "PXP",
+        "nvs_region": "TPNV",
+        "fields": {
+          "power_enable": "TPWG",
+          "power_polarity": "TPWP",
+          "reset": "TRSG",
+          "reset_polarity": "TRSP",
+          "root_dev": "DRPD",
+          "root_func": "DRPF"
+        },
+        "sbrg_64bit": true,
+        "mmio_formula": "SBRG + GDSC[GCOM][0] + GDSC[GCOM][1][GGRP][1] + GNMB * 0x10 (bit 0)"
+      }
+    }
+  ]
+}

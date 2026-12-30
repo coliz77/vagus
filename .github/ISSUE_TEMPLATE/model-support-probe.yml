@@ -1,0 +1,62 @@
+name: 机型适配与硬件诊断提交 | Model Support & Hardware Probe
+description: 提交 Razer Blade 16 (2024/2026) 或其他雷蛇机型的只读诊断 JSON | Submit a read-only hardware probe JSON for Razer Blade 16 (2024/2026) or other models
+title: "[Model Support] "
+labels: ["hardware-probe"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢协助适配新机型 / Thank you for helping expand model support!
+        **100% 纯只读 / Strictly Read-Only**：不会修改系统设置，无需安装 Python，也无需安装 `inpoutx64.sys`。
+        请打开 Vagus → **⚙ 设置与诊断 / Settings → Export Hardware Diagnostic JSON（导出硬件诊断 JSON）**（或运行 `Save-Probe.cmd`），并将生成的 `.json` 粘贴或拖入下方。
+
+  - type: dropdown
+    id: model
+    attributes:
+      label: 笔记本型号 | Laptop Model
+      options:
+        - Razer Blade 16 (2024, RZ09-0510 / SO6100)
+        - Razer Blade 16 (2026, RZ09-0581 / SO6120)
+        - Razer Blade 16 (2025, RZ09-0528 / SO6110 - non-5090 or newer BIOS)
+        - Other Razer Blade / Dual-GPU Laptop (其他机型)
+    validations:
+      required: true
+
+  - type: input
+    id: specs
+    attributes:
+      label: 配置与 BIOS 版本 | CPU / dGPU & BIOS Version
+      description: 例如 / e.g. Core Ultra 9 275HX / RTX 5090, BIOS 3.00, Windows 11 24H2
+      placeholder: i9-14900HX / RTX 4090, BIOS 1.08, Win11 24H2
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: tested_features
+    attributes:
+      label: Vagus 当前可用功能反馈 | Working Features in Vagus (Optional)
+      options:
+        - label: 主界面与温度/功耗监控正常 | Main UI & sensor monitoring work
+        - label: 性能模式（静音 / 平衡 / 性能）可切换 | Performance modes (Quiet / Balanced / Performance) switch properly
+        - label: 机身风扇手动转速调节正常 | Manual fan RPM control works
+        - label: 键盘亮度 / 灯效控制正常 | Keyboard brightness / lighting effects work
+        - label: 后盖 Logo 开关或亮度可调 | Rear lid Logo toggle / brightness works
+        - label: 电池充电上限调节正常 | Battery charge limit works
+
+  - type: textarea
+    id: probe_json
+    attributes:
+      label: 硬件诊断 JSON | Hardware Probe JSON (Paste or drag & drop .json file)
+      description: 可直接将导出的 `vagus-probe-*.json` 拖拽到此框生成附件链接 / Drag & drop `vagus-probe-*.json` here or paste its contents.
+      placeholder: Paste exported JSON or drag & drop the .json file here...
+      render: json
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: 隐私确认 | Privacy Confirmation
+      options:
+        - label: 我已确认导出的 JSON 不含个人敏感信息（默认不含序列号、UUID 与用户名）/ Confirmed no personal info is included (serials, UUIDs, and usernames are omitted)
+          required: true

@@ -1,0 +1,33 @@
+# Local drivers and third-party InpOut installers must stay out of source releases.
+*.[sS][yY][sS]
+*[iI][nN][pP][oO][uU][tT]*.[dD][lL][lL]
+*[iI][nN][pP][oO][uU][tT]*.[eE][xX][eE]
+*[iI][nN][pP][oO][uU][tT]*.[zZ][iI][pP]
+/dist/
+__pycache__/
+*.pyc
+*.obj
+*.res
+
+# Local IDE/research archives, deprecated EFI binaries, and empty stubs.
+/.vscode/
+/bios/
+/改进建议/
+/EFI/
+/persistent/
+/EcoBoot.cer
+
+# Machine-specific state, web cache, logs and recovery journals.
+/webview_cache/
+/backups/
+/*_backups/
+/boot_visuals_history/
+/cooling_pad/
+/core_affinity/
+/curve_state/
+/fan_control/
+/gpio_diagnostics/
+/gpio_domain/
+/panel_runs/
+/*.json
+!/gpu_profiles.json
