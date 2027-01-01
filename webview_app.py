@@ -776,7 +776,7 @@ class _AppController:
     def __init__(self, *, controller=None, backends=None, enable_tray=True, enable_poller=True, enable_hud=True):
         self.eco = controller
         self.backends = backends or {}
-        self.prefs = _load_json(PREFS_PATH, {'close_to_tray': True, 'appearance': 'dark', 'language': 'auto', 'auto_reassert_gpio': True, 'lighting_linked': False, 'poll_interval_s': 1.0})
+        self.prefs = _load_json(PREFS_PATH, {'close_to_tray': True, 'appearance': 'dark', 'language': 'auto', 'auto_reassert_gpio': False, 'lighting_linked': False, 'poll_interval_s': 1.0})
         if self.prefs.get('appearance') not in ('dark', 'light', 'system'):
             self.prefs['appearance'] = 'dark'
         if self.prefs.get('language') not in ('auto', 'zh', 'en'):
@@ -1188,9 +1188,10 @@ class _AppController:
         elif key == 'gpu_on':
             with self._write_guard('恢复独显'):
                 res = self.gpu_restore()
-            self._push_event({'type': 'toast', 'text': (res.get('summary') or res.get('error') or
-                                                         '独显恢复状态未确认。').splitlines()[0],
-                              'kind': 'ok' if res.get('ok') else 'err'})
+            first = (res.get('summary') or res.get('error') or '独显恢复状态未确认。').splitlines()[0]
+            details = ' · '.join(dict.fromkeys([first, *(res.get('warnings') or [])]))
+            self._push_event({'type': 'toast', 'text': details,
+                              'kind': ('warn' if res.get('warnings') else 'ok') if res.get('ok') else 'err'})
             self._push_event({'type': 'refresh_overview'})
         elif key == 'display_change':
             self._defer_gpu_monitor(10.0)
@@ -1262,7 +1263,7 @@ class _AppController:
                 sensors.set_display_off(False)
         self._defer_gpu_monitor(8.0)
         self._changed.set()
-        if not self.prefs.get('auto_reassert_gpio', True):
+        if not self.prefs.get('auto_reassert_gpio', False):
             return
         self._clear_gpu_backoff()
         with self._lock:
@@ -1279,7 +1280,7 @@ class _AppController:
     def _run_resume_reassert(self, seq=None, retry=False):
         if seq is not None and seq != self._resume_seq:
             return
-        if self.closing or not self.prefs.get('auto_reassert_gpio', True):
+        if self.closing or not self.prefs.get('auto_reassert_gpio', False):
             return
         try:
             with self._write_guard('唤醒恢复'):

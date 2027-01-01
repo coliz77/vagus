@@ -102,12 +102,15 @@ def operation_lock():
     api.CreateMutexW.argtypes, api.CreateMutexW.restype = [C.c_void_p, W.BOOL, W.LPCWSTR], W.HANDLE
     api.WaitForSingleObject.argtypes, api.WaitForSingleObject.restype = [W.HANDLE, W.DWORD], W.DWORD
     api.ReleaseMutex.argtypes = api.CloseHandle.argtypes = [W.HANDLE]
-    handle = api.CreateMutexW(None, False, r'Local\SO6110.GpuMode')
+    handle = api.CreateMutexW(None, False, r'Global\SO6110.GpuMode')
     if not handle:
         raise C.WinError(C.get_last_error())
     acquired = False
     try:
-        acquired = api.WaitForSingleObject(handle, 0) in (0, 0x80)
+        result = api.WaitForSingleObject(handle, 0)
+        acquired = result in (0, 0x80)
+        if result == 0x80:
+            raise RuntimeError('上次显卡操作异常退出，已中止本次操作，请重新检查恢复状态。')
         if not acquired:
             raise RuntimeError('显卡操作正在进行，请稍后重试。')
         yield

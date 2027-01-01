@@ -8,6 +8,36 @@ import traceback
 import sys
 
 
+def _tray_executable():
+    """Identify the existing core, which can belong to a different install."""
+    from desktop_presence import TRAY_CLASS, TRAY_TITLE
+    user, kernel = C.WinDLL('user32'), C.WinDLL('kernel32')
+    user.FindWindowW.argtypes, user.FindWindowW.restype = [W.LPCWSTR, W.LPCWSTR], W.HWND
+    user.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+    kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [W.DWORD, W.BOOL, W.DWORD], W.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)]
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    hwnd = user.FindWindowW(TRAY_CLASS, TRAY_TITLE)
+    pid = W.DWORD()
+    if not hwnd or not user.GetWindowThreadProcessId(hwnd, C.byref(pid)):
+        return None
+    handle = kernel.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        buf = C.create_unicode_buffer(32768)
+        size = W.DWORD(len(buf))
+        if kernel.QueryFullProcessImageNameW(handle, 0, buf, C.byref(size)):
+            return Path(buf.value)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _different_install(owner, requested):
+    return (owner is not None and owner.name.lower() == requested.name.lower() == 'vagus.exe'
+            and owner != requested)
+
+
 @contextmanager
 def single_instance(wait_seconds=0.0):
     kernel = C.WinDLL('kernel32', use_last_error=True)
@@ -43,6 +73,14 @@ def run(main):
                 main()
             else:
                 if '--autostart' in sys.argv[1:]:
+                    return
+                owner = _tray_executable()
+                requested = Path(sys.executable)
+                if _different_install(owner, requested):
+                    user.MessageBoxW(None,
+                        f'正在运行另一份 Vagus：\n{owner}\n\n本次打开的是：\n{requested}\n\n'
+                        '请先在原窗口完成独显恢复，再从托盘退出原程序，随后重新打开本程序。',
+                        'Vagus · 启动目录不同', 0x30)
                     return
                 from desktop_presence import activate_existing
                 if not activate_existing():

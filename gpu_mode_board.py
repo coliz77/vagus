@@ -51,8 +51,9 @@ class PortTransport:
 
     def close(self):
         if self.handle:
-            self.api.CloseHandle(self.handle)
-            self.handle = None
+            handle, self.handle = self.handle, None
+            if not self.api.CloseHandle(handle):
+                raise C.WinError(C.get_last_error())
 
 
 class BoardMode:
@@ -63,8 +64,8 @@ class BoardMode:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self.io.close()
+    def __exit__(self, kind, exc, tb):
+        gpio_signed._finish(self.io, exc)
 
     def _get(self, base, selector):
         self.io.write(base, selector)

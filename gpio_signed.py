@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 from types import MappingProxyType
+import subprocess
 import sys
 import time
 import uuid
@@ -225,6 +226,37 @@ def _expected(high):
     return 0xC1 if high else 0x80
 
 
+@lru_cache(maxsize=1)
+def _vbs_status():
+    # VBS running state is established at boot. Never cache a failed query.
+    shell = DRIVER_PATH.parents[1] / 'WindowsPowerShell/v1.0/powershell.exe'
+    cmd = (r"(Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard "
+           r"-ClassName Win32_DeviceGuard -ErrorAction Stop).VirtualizationBasedSecurityStatus")
+    proc = subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-Command', cmd],
+                          capture_output=True, timeout=8, check=True,
+                          creationflags=subprocess.CREATE_NO_WINDOW)
+    value = proc.stdout.strip()
+    if value not in (b'0', b'1', b'2'):
+        raise ValueError('VBS')
+    return int(value)
+
+
+def pci_problem():
+    # Legacy ECAM is unsafe on SDEV/VBS systems, even for diagnostics.
+    try:
+        if _vbs_status() == 0:
+            return ''
+        return 'VBS 已启用，已禁用旧版 PCI 配置访问。请保留 Windows 安全设置。'
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return '无法核实 VBS 状态，已禁用旧版 PCI 配置访问。'
+
+
+def pin_state(value):
+    if type(value) is not int or not 0 <= value < 0xFF or not value & 0x80:
+        return 'unknown'
+    return {LOW: 'low', 0xC1: 'high'}.get(value & 0xC1, 'mixed')
+
+
 class InpOutTransport:
     """One GPIO bank or one fixed read-only telemetry block per handle."""
 
@@ -238,6 +270,10 @@ class InpOutTransport:
         problem = inpout_problem()
         if problem:
             raise GpioError(problem)
+        if region == 'gpp9':
+            problem = pci_problem()
+            if problem:
+                raise GpioError(problem)
         kernel = C.WinDLL('kernel32', use_last_error=True)
         self._create = kernel.CreateFileW
         self._create.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p,
@@ -255,8 +291,8 @@ class InpOutTransport:
         self.handle = handle
         try:
             self._map()
-        except Exception:
-            self.close()
+        except BaseException as exc:
+            _finish(self, exc)
             raise
 
     def _map(self):
@@ -271,9 +307,13 @@ class InpOutTransport:
         if not self._ioctl(self.handle, IOCTL_MAP, C.byref(request), C.sizeof(request),
                            C.byref(request), C.sizeof(request), C.byref(returned), None):
             raise GpioError(f'读取 {self._region} 区域失败：{C.WinError(C.get_last_error())}')
-        if returned.value != C.sizeof(request) or not request.address:
-            raise GpioError('驱动返回的物理映射无效。')
+        if not request.address or request.address == _INVALID:
+            raise GpioError('驱动未返回有效映射。')
         self.section, self._address = request.section, request.address
+        if (returned.value != C.sizeof(request) or request.physical != base
+                or request.length < span or self._address < 0x10000
+                or self._address % 4096 or self._address + span > _INVALID):
+            raise GpioError('驱动返回的物理映射范围无效。')
 
     def read(self, offset):
         if self._region != 'gpio' or type(offset) is not int or offset not in PINS.values():
@@ -295,11 +335,20 @@ class InpOutTransport:
         address, length = _BLOCKS[self._region]
         start = self._address + (address & (READ_ALIGN - 1))
         data = bytearray(length)
-        # Preserve the decoder's fixed layout without reading unused PCI fields.
-        offsets = _GPP9_DWORDS if self._region == 'gpp9' else range(0, length, 4)
-        for offset in offsets:
-            count = min(4, length - offset)
-            data[offset:offset + count] = C.string_at(start + offset, count)
+        if self._region == 'gpp9':
+            # A byte copy does not guarantee the transaction width required by ECAM.
+            # Keep the sparse layout and use the control path's aligned scalar loads.
+            if self._address < 0x10000 or start % 4:
+                raise GpioError('GPP9 配置窗口地址无效。')
+            for offset in _GPP9_DWORDS:
+                word = C.c_uint32.from_address(start + offset).value
+                data[offset:offset + 4] = word.to_bytes(4, 'little')
+                if offset == 0 and word != GPP9_VENDOR_DEVICE:
+                    break  # Preserve the bad ID for diagnostics. No further reads.
+        else:
+            for offset in range(0, length, 4):
+                count = min(4, length - offset)
+                data[offset:offset + count] = C.string_at(start + offset, count)
         return bytes(data)
 
     def _gpp9_base(self):
@@ -318,7 +367,10 @@ class InpOutTransport:
         if type(offset) is not int or offset not in _GPP9_READ16_OFFSETS:
             raise GpioError('GPP9 配置读取偏移不在白名单内。')
         base = self._verify_gpp9_identity()
-        return int(C.c_uint16.from_address(base + offset).value)
+        value = int(C.c_uint16.from_address(base + offset).value)
+        if value == 0xFFFF:
+            raise GpioError('GPP9 配置响应无效，已停止操作。')
+        return value
 
     def write_gpp9_u16(self, offset, value):
         if type(offset) is not int or offset not in _GPP9_WRITE16_OFFSETS:
@@ -336,21 +388,44 @@ class InpOutTransport:
         C.c_uint16.from_address(base + offset).value = value
 
     def close(self):
-        if self.handle and self._address:
-            request = _Map(section=self.section, address=self._address)
-            returned = W.DWORD()
-            self._ioctl(self.handle, IOCTL_UNMAP, C.byref(request), C.sizeof(request),
-                        None, 0, C.byref(returned), None)
-            self._address = self.section = None
-        if self.handle:
-            self._close(self.handle)
-            self.handle = None
+        handle = self.handle
+        if not handle:
+            return
+        address, section = self._address, self.section
+        self.handle = self._address = self.section = None
+        errors = []
+        try:
+            if address:
+                request = _Map(section=section, address=address)
+                returned = W.DWORD()
+                if not self._ioctl(handle, IOCTL_UNMAP, C.byref(request), C.sizeof(request),
+                                   None, 0, C.byref(returned), None):
+                    errors.append(f'解除映射失败 ({C.get_last_error()})')
+        except Exception as exc:
+            errors.append(str(exc))
+        finally:
+            try:
+                if not self._close(handle):
+                    errors.append(f'关闭设备失败 ({C.get_last_error()})')
+            except Exception as exc:
+                errors.append(str(exc))
+        if errors:
+            raise GpioError('；'.join(errors))
 
     def __del__(self):
         try:
             self.close()
         except Exception:
             pass
+
+
+def _finish(resource, original):
+    try:
+        resource.close()
+    except Exception as cleanup:
+        if original is None:
+            raise
+        original.add_note('设备清理失败：' + str(cleanup))
 
 
 def read_physical(address, length):
@@ -364,13 +439,13 @@ def read_physical(address, length):
     try:
         return transport.read_block()
     finally:
-        transport.close()
+        _finish(transport, sys.exception())
 
 
 def backend_problem():
     """Check the locally installed InpOutx64 driver without opening the device."""
     reason = inpout_problem()
-    return reason + '已禁用独显物理断电。' if reason else ''
+    return reason + '已禁用独显物理断电。' if reason else pci_problem()
 
 
 def backend_present():
@@ -485,6 +560,10 @@ class Gpp9LinkControl:
                 and expected_width and 0 < width < expected_width):
             retry_disable = self.set_link_disable(True)
             retry_down = self.poll_link(expect_up=False, timeout=timeout)
+            if not retry_down['reached']:
+                # Undo our disable, but never count a failed retry as successful.
+                self.set_link_disable(False)
+                raise GpioError('GPP9 降宽重试断链超时，已撤销本轮禁用。')
             self.sleep(0.02)
             retry_release = self.set_link_disable(False)
             retry_up = self.poll_link(expect_up=True, timeout=timeout)
@@ -496,6 +575,9 @@ class Gpp9LinkControl:
                 'release': retry_release,
                 'poll_up': retry_up,
             }
+        if not result.get('width_retry', result)['poll_up']['reached']:
+            result['after'] = self.read_state()
+            return result
         cedr_clear = self.clear_cedr()
         result['cedr_clear'] = cedr_clear
         if cedr_clear.get('was_set') and cedr_clear.get('reasserted'):
@@ -509,8 +591,8 @@ class Gpp9LinkControl:
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.close()
+    def __exit__(self, kind, exc, tb):
+        _finish(self, exc)
 
 
 class InpOutGpio:
@@ -532,7 +614,7 @@ class InpOutGpio:
         new = (old & 0x3F) | (HIGH if high else LOW)
         self.transport.write(offset, new)
         actual = self.transport.read(offset)
-        if actual & 0xC1 != _expected(high):
+        if actual == 0xFF or actual & 0xC1 != _expected(high):
             raise GpioError(f'GPIO{pin} 写入未生效或引脚回读不符：0x{actual:02X}。')
         return actual
 
@@ -545,7 +627,7 @@ class InpOutGpio:
             elapsed += delay
             values = self.read()
             checks.append({'after_seconds': elapsed, 'values': values})
-            if any((values[pin] & 0xC1) != expected for pin in PINS):
+            if any(values[pin] == 0xFF or (values[pin] & 0xC1) != expected for pin in PINS):
                 state = '高' if high else '低'
                 raise GpioError(f'GPIO 未保持{state}电平；{elapsed:g} 秒后 '
                     f'GPIO9=0x{values[9]:02X}，GPIO40=0x{values[40]:02X}。'
@@ -557,6 +639,8 @@ class InpOutGpio:
         if all((before[pin] & 0xC1) == _expected(False) for pin in PINS):
             return {'before': before, 'after': before, 'already_low': True,
                     'sequence': 'already low; no writes', 'readbacks': self._settle(False)}
+        if any(pin_state(v) != 'high' for v in before.values()):
+            raise GpioError('关电前 GPIO 状态不一致，未写入。')
         self.write(40, False)
         self.sleep(0.001)
         self.write(9, False)
@@ -570,9 +654,11 @@ class InpOutGpio:
 
     def restore(self):
         before = self.read()
-        if all((before[pin] & 0xC1) == _expected(True) for pin in PINS):
+        if all(pin_state(before[pin]) == 'high' for pin in PINS):
             return {'before': before, 'after': before, 'already_high': True,
                     'sequence': 'already high; no reset or writes', 'readbacks': []}
+        if any(pin_state(v) != 'low' for v in before.values()):
+            raise GpioError('上电前 GPIO 状态不一致，未执行复位。')
         self.write(40, False)
         self.sleep(0.001)
         self.write(9, True)
@@ -580,7 +666,7 @@ class InpOutGpio:
         self.write(40, True)
         self.sleep(0.100)
         after = self.read()
-        if any((after[pin] & 0xC1) != _expected(True) for pin in PINS):
+        if any(pin_state(after[pin]) != 'high' for pin in PINS):
             raise GpioError(f'上电读回失败：GPIO9=0x{after[9]:02X}，GPIO40=0x{after[40]:02X}。')
         return {'before': before, 'after': after,
                 'sequence': 'GPIO40 low; 1 ms; GPIO9 high; 7 ms; GPIO40 high; 100 ms',
@@ -599,8 +685,8 @@ class InpOutGpio:
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.close()
+    def __exit__(self, kind, exc, tb):
+        _finish(self, exc)
 
 
 def snapshot():
@@ -615,16 +701,10 @@ def snapshot():
 
 def _main(argv=None):
     import argparse
-    parser = argparse.ArgumentParser(description='SO6110 GPIO40/9 signed-driver control')
-    parser.add_argument('action', choices=('read', 'cut', 'restore'))
-    args = parser.parse_args(argv)
-    if args.action == 'read':
-        print(json.dumps(snapshot(), ensure_ascii=False, indent=2))
-        return
-    with InpOutGpio() as gpio:
-        result = gpio.cut() if args.action == 'cut' else gpio.restore()
-        result['driver'] = driver_info()
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser(description='SO6110 GPIO40/9 read-only status')
+    parser.add_argument('action', choices=('read',))
+    parser.parse_args(argv)
+    print(json.dumps(snapshot(), ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

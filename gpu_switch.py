@@ -318,8 +318,8 @@ class _BaseAdapter:
             if restore_stage:
                 entry['restore_stage'] = restore_stage
             owner.op_store.write(entry)
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError('独显操作记录保存失败，已停止后续操作：' + str(exc)) from exc
 
     @staticmethod
     def _clear_op(owner):
@@ -444,6 +444,9 @@ class PnpDisplayAdapter(_BaseAdapter):
         current, cleanup = owner.record, None
         try:
             current = self._preflight(owner, op)
+            self._write_op(owner, op, status='in_progress', driver_disabled=False,
+                           power_backend=None)
+            op['intent_saved'] = True
             if owner.cleanup:
                 if release_ui:
                     owner.cleanup.check(current, close, allow_ui=True)
@@ -498,50 +501,48 @@ class PnpDisplayAdapter(_BaseAdapter):
             return owner._abort(op, current, op['stage'], '独显未停用：' + str(exc), cleanup)
 
         op['stage'] = 'driver'
-        with self._in_flight(owner, op):
-            self._write_op(owner, op, status='in_progress', driver_disabled=False, power_backend=None)
+        try:
+            igpu_id = (owner.record or {}).get('igpu_instance_id')
+            if hasattr(owner.backend, 'pnp_set_enabled'):
+                report = owner.backend.pnp_set_enabled(
+                    op['initial_instance'], False, igpu_instance_id=igpu_id)
+            else:
+                report = owner.backend.set_enabled(False, acknowledged=True)
+            live = report.get('after_snapshot') if isinstance(report, dict) else None
+            if not isinstance(live, dict):
+                live = _snapshot_fast(owner.backend)
+            if (live.get('target_instance_id') != op['initial_instance']
+                    or _dgpu_state(live) != 'disabled'):
+                raise RuntimeError('标准停用读回未确认代码 22。')
+            current = live
+            op['driver_disabled_by_op'] = True
+            op['stages'].append('driver')
+            self._write_op(owner, op, status='completed', driver_disabled=True, power_backend=None)
+            parts = [(cleanup or {}).get('summary', ''), '\n'.join(owner.warnings),
+                     '独显驱动已停用（标准停用不保证物理供电轨完全断电）。']
+            return owner._result(
+                True, '\n\n'.join(p for p in parts if p).strip(), op, current,
+                cleanup=cleanup, items=(cleanup or {}).get('items'), driver_off_verified=True,
+            )
+        except Exception as exc:
+            detail = '停用独显驱动失败：' + str(exc)
             try:
-                igpu_id = (owner.record or {}).get('igpu_instance_id')
-                if hasattr(owner.backend, 'pnp_set_enabled'):
-                    report = owner.backend.pnp_set_enabled(
-                        op['initial_instance'], False, igpu_instance_id=igpu_id)
-                else:
-                    report = owner.backend.set_enabled(False, acknowledged=True)
-                live = report.get('after_snapshot') if isinstance(report, dict) else None
-                if not isinstance(live, dict):
-                    live = _snapshot_fast(owner.backend)
-                if (live.get('target_instance_id') != op['initial_instance']
-                        or _dgpu_state(live) != 'disabled'):
-                    raise RuntimeError('标准停用读回未确认代码 22。')
-                current = live
-                op['driver_disabled_by_op'] = True
-                op['stages'].append('driver')
-                self._write_op(owner, op, status='completed', driver_disabled=True, power_backend=None)
-                parts = [(cleanup or {}).get('summary', ''), '\n'.join(owner.warnings),
-                         '独显驱动已停用（标准停用不保证物理供电轨完全断电）。']
-                return owner._result(
-                    True, '\n\n'.join(p for p in parts if p).strip(), op, current,
-                    cleanup=cleanup, items=(cleanup or {}).get('items'), driver_off_verified=True,
-                )
-            except Exception as exc:
-                detail = '停用独显驱动失败：' + str(exc)
-                try:
-                    live = _snapshot_fast(owner.backend)
-                    if (live.get('target_instance_id') == op['initial_instance']
-                            and _dgpu_state(live) == 'enabled'):
-                        res = owner._abort(op, live, 'driver', detail, cleanup)
-                        if not res.get('recovery_needed'):
-                            self._clear_op(owner)
-                        else:
-                            self._write_op(owner, op, status='recovery_needed',
-                                           driver_disabled=False, power_backend=None)
-                        return res
-                except Exception as check_err:
-                    detail += '\n' + str(check_err)
-                self._write_op(owner, op, status='recovery_needed',
-                               driver_disabled=True, power_backend=None)
-                return owner._result(False, detail + '\n请使用“恢复独显”恢复设备与服务。',
-                                     op, current, cleanup=cleanup, recovery_needed=True, failed_stage='driver')
+                live = _snapshot_fast(owner.backend)
+                if (live.get('target_instance_id') == op['initial_instance']
+                        and _dgpu_state(live) == 'enabled'):
+                    res = owner._abort(op, live, 'driver', detail, cleanup)
+                    if not res.get('recovery_needed'):
+                        self._clear_op(owner)
+                    else:
+                        self._write_op(owner, op, status='recovery_needed',
+                                       driver_disabled=False, power_backend=None)
+                    return res
+            except Exception as check_err:
+                detail += '\n' + str(check_err)
+            self._write_op(owner, op, status='recovery_needed',
+                           driver_disabled=True, power_backend=None)
+            return owner._result(False, detail + '\n请使用“恢复独显”恢复设备与服务。',
+                                 op, current, cleanup=cleanup, recovery_needed=True, failed_stage='driver')
 
 
 class So6110CutAdapter(_BaseAdapter):
@@ -657,6 +658,9 @@ class So6110CutAdapter(_BaseAdapter):
 
         try:
             current = self._preflight(owner, op)
+            self._write_op(owner, op, status='in_progress', driver_disabled=False,
+                           power_backend='so6110_gpio' if op['initial_state'] == 'disabled' else None)
+            op['intent_saved'] = True
             if owner.cleanup:
                 op['stage'] = 'cleanup'
                 if release_ui:
@@ -719,73 +723,74 @@ class So6110CutAdapter(_BaseAdapter):
                     w_text = f'{final_w:.1f} W' if isinstance(final_w, (int, float)) else '未知'
                     owner.warnings.append(
                         f"断电前独显功耗仍偏高（{w_text}），已等待 {settle['waited_s']:.1f} 秒回落后继续断电。")
-        with self._in_flight(owner, op):
-            self._write_op(owner, op, status='in_progress', driver_disabled=False, power_backend='so6110_gpio')
-            if op['initial_state'] == 'enabled':
-                try:
-                    identity = {'expected_instance': op['initial_instance']} if current.get('cut_supported') else {}
-                    report = owner.backend.set_enabled(False, acknowledged=True, **identity)
-                    live = report.get('after_snapshot') if isinstance(report, dict) else None
-                    if not isinstance(live, dict):
-                        live = _snapshot_fast(owner.backend)
-                    if (live.get('target_instance_id') != op['initial_instance']
-                            or _dgpu_state(live) != 'disabled'):
-                        raise RuntimeError('驱动停用读回未确认。')
-                    current = live
-                    op['driver_disabled_by_op'] = True
-                    op['stages'].append('driver')
-                except Exception as exc:
-                    detail = '停用独显驱动失败：' + str(exc)
-                    try:
-                        live = _snapshot_fast(owner.backend)
-                        if live.get('target_instance_id') == op['initial_instance']:
-                            if _dgpu_state(live) == 'enabled':
-                                res = owner._abort(op, live, 'driver', detail, cleanup)
-                                if not res.get('recovery_needed'):
-                                    self._clear_op(owner)
-                                return res
-                            if _dgpu_state(live) == 'disabled':
-                                recovered = owner._recover_driver_and_services(op, live)
-                                if recovered['ok']:
-                                    self._clear_op(owner)
-                                else:
-                                    self._write_op(owner, op, status='recovery_needed',
-                                                   driver_disabled=True, power_backend='so6110_gpio')
-                                return owner._result(False, detail + '\n' + recovered['summary'], op, live,
-                                                    cleanup=cleanup, recovery_needed=not recovered['ok'],
-                                                    failed_stage='driver')
-                    except Exception as rollback_error:
-                        detail += '\n' + str(rollback_error)
-                    self._write_op(owner, op, status='recovery_needed',
-                                   driver_disabled=op.get('driver_disabled_by_op', False),
-                                   power_backend='so6110_gpio')
-                    return owner._result(False, detail + '\n驱动恢复未确认，请使用“恢复独显”。',
-                                        op, current, cleanup=cleanup, recovery_needed=True, failed_stage='driver')
-            else:
-                op['stages'].append('already_disabled')
-            try:
-                cut_kwargs = {'op_id': op['op_id']}
-                if baseline is not None:
-                    cut_kwargs['performance_baseline'] = baseline
-                power = owner.power.cut(**cut_kwargs)
-            except Exception as exc:
-                res = owner._handle_power_failure(exc, op, cleanup, current)
-                if res.get('recovery_needed'):
-                    self._write_op(owner, op, status='recovery_needed',
-                                   driver_disabled=op.get('driver_disabled_by_op', False),
-                                   power_backend='so6110_gpio')
-                else:
-                    self._clear_op(owner)
-                return res
-            op['stages'].append('power')
-            self._write_op(owner, op, status='completed',
-                           driver_disabled=op.get('driver_disabled_by_op', False),
+        try:
+            self._write_op(owner, op, status='in_progress', driver_disabled=False,
                            power_backend='so6110_gpio')
-            parts = [(cleanup or {}).get('summary', ''), '\n'.join(owner.warnings),
-                     power.get('summary', '独显关闭流程已完成。')]
-            return owner._result(True, '\n\n'.join(part for part in parts if part).strip(),
-                                op, current, cleanup=cleanup, items=(cleanup or {}).get('items'),
-                                power=power, driver_off_verified=True)
+        except Exception as exc:
+            return owner._abort(op, current, 'journal', str(exc), cleanup)
+        if op['initial_state'] == 'enabled':
+            try:
+                identity = {'expected_instance': op['initial_instance']} if current.get('cut_supported') else {}
+                report = owner.backend.set_enabled(False, acknowledged=True, **identity)
+                live = report.get('after_snapshot') if isinstance(report, dict) else None
+                if not isinstance(live, dict):
+                    live = _snapshot_fast(owner.backend)
+                if (live.get('target_instance_id') != op['initial_instance']
+                        or _dgpu_state(live) != 'disabled'):
+                    raise RuntimeError('驱动停用读回未确认。')
+                current = live
+                op['driver_disabled_by_op'] = True
+                op['stages'].append('driver')
+            except Exception as exc:
+                detail = '停用独显驱动失败：' + str(exc)
+                try:
+                    live = _snapshot_fast(owner.backend)
+                    if live.get('target_instance_id') == op['initial_instance']:
+                        if _dgpu_state(live) == 'enabled':
+                            res = owner._abort(op, live, 'driver', detail, cleanup)
+                            return res
+                        if _dgpu_state(live) == 'disabled':
+                            recovered = owner._recover_driver_and_services(op, live)
+                            if recovered['ok']:
+                                self._clear_op(owner)
+                            else:
+                                self._write_op(owner, op, status='recovery_needed',
+                                               driver_disabled=True, power_backend='so6110_gpio')
+                            return owner._result(False, detail + '\n' + recovered['summary'], op, live,
+                                                cleanup=cleanup, recovery_needed=not recovered['ok'],
+                                                failed_stage='driver')
+                except Exception as rollback_error:
+                    detail += '\n' + str(rollback_error)
+                self._write_op(owner, op, status='recovery_needed',
+                               driver_disabled=op.get('driver_disabled_by_op', False),
+                               power_backend='so6110_gpio')
+                return owner._result(False, detail + '\n驱动恢复未确认，请使用“恢复独显”。',
+                                    op, current, cleanup=cleanup, recovery_needed=True, failed_stage='driver')
+        else:
+            op['stages'].append('already_disabled')
+        try:
+            cut_kwargs = {'op_id': op['op_id']}
+            if baseline is not None:
+                cut_kwargs['performance_baseline'] = baseline
+            power = owner.power.cut(**cut_kwargs)
+        except Exception as exc:
+            res = owner._handle_power_failure(exc, op, cleanup, current)
+            if res.get('recovery_needed'):
+                self._write_op(owner, op, status='recovery_needed',
+                               driver_disabled=op.get('driver_disabled_by_op', False),
+                               power_backend='so6110_gpio')
+            else:
+                self._clear_op(owner)
+            return res
+        op['stages'].append('power')
+        self._write_op(owner, op, status='completed',
+                       driver_disabled=op.get('driver_disabled_by_op', False),
+                       power_backend='so6110_gpio')
+        parts = [(cleanup or {}).get('summary', ''), '\n'.join(owner.warnings),
+                 power.get('summary', '独显关闭流程已完成。')]
+        return owner._result(True, '\n\n'.join(part for part in parts if part).strip(),
+                            op, current, cleanup=cleanup, items=(cleanup or {}).get('items'),
+                            power=power, driver_off_verified=True)
 
 
 _ADAPTERS = {
@@ -861,6 +866,8 @@ class OffPlan:
             reason += '\n' + restored['summary']
         failed = bool(restored and not restored['ok'])
         op['rollback_status'] = 'failed' if failed else 'restored' if restored else 'not_needed'
+        if not failed and op.get('intent_saved'):
+            self.adapter._clear_op(self)
         if (failed and op['action'] == 'cut' and op['initial_state'] == 'enabled'
                 and not op['driver_disabled_by_op']):
             # A service stop may fail before the driver operation even starts.
@@ -922,7 +929,8 @@ class OffPlan:
                 'snapshot': after}
 
     def _handle_power_failure(self, exc, op, cleanup, live):
-        gpio_attempted = bool(getattr(exc, 'gpio_attempted', False))
+        # A missing outcome after entering a hardware operation is uncertain.
+        gpio_attempted = getattr(exc, 'gpio_attempted', None) is not False
         op['gpio_attempted'] = gpio_attempted
         op['domain_changed'] = bool(getattr(exc, 'domain_changed', False))
         op['domain_restored'] = bool(getattr(exc, 'domain_restored', False))
@@ -996,7 +1004,8 @@ class OffPlan:
             with self.adapter.lock_context(self), _LOCK, guard as desktop:
                 if desktop and desktop.get('had_shell') is False:
                     raise RuntimeError('桌面和任务栏未同时响应，未关闭应用或停用独显。')
-                result = self.adapter.run(self, op, choices, close, release_ui)
+                with self.adapter._in_flight(self, op):
+                    result = self.adapter.run(self, op, choices, close, release_ui)
             if desktop:
                 result['desktop'] = desktop
                 if not desktop.get('alive'):
@@ -1143,6 +1152,16 @@ def restore(backend, *, power_backend=None, service_backend=None, op_store=None)
         if snap.get('cut_restore_blocked'):
             raise RuntimeError((snap.get('facts') or {}).get('recovery_reason')
                                or 'GPIO 驱动不可用，已保留供电恢复记录。')
+        if backend is gpu_runtime:
+            import gpu_domain
+            session = gpu_domain.read_session()
+            if (session.get('error') or (active_op or {}).get('corrupt')
+                    or (session.get('pending') and active_op and (
+                        active_op.get('action') != 'cut' or not active_op.get('op_id')
+                        or session.get('op_id') != active_op.get('op_id')))):
+                raise RuntimeError('独显恢复记录冲突或损坏，已保留记录，未修改设备。')
+            if not active_op and not session.get('pending') and _dgpu_state(snap) == 'enabled':
+                return dict(success=True, summary='独显已启用，无需重复恢复。', warnings=[])
         if (isinstance(active_op, dict) and not active_op.get('corrupt')
                 and active_op.get('action') == 'disable'):
             return _restore_pnp_disable(backend, snap, active_op, service_backend, store)
@@ -1211,7 +1230,12 @@ def _restore_cut(backend, snap, active_op, pb, service_backend, store):
         if services_only or (retry_stage in ('driver', 'services') and same_enabled):
             current = snap
         else:
-            power = pb.restore()
+            if backend is gpu_runtime and pb is gpu_power:
+                if active_op and store is not None:
+                    store.write(dict(active_op, status='recovery_needed', restore_stage='power'))
+                power = pb.restore(expected_op_id=op_id)
+            else:
+                power = pb.restore()
             record = power.get('record') or {}
             domain = record.get('domain') or {}
             if op_id and domain.get('op_id') and domain['op_id'] != op_id:
@@ -1290,7 +1314,12 @@ def _restore_cut(backend, snap, active_op, pb, service_backend, store):
         if checks['performance'].get('error'):
             warnings.append('性能状态复核未完成：' + str(checks['performance']['error']))
         perf_headline = checks['performance'].get('headline')
+        link_check = checks['performance'].get('link') or {}
+        if link_check and link_check.get('ok') is None:
+            warnings.append('独显已恢复，GPP9 链路性能待验证。')
         power_check = checks['performance'].get('power') or {}
+        if power_check.get('status') == 'unverified':
+            warnings.append('当前供电或档位无法与关电前直接比较，功率待验证。')
         if power_check.get('status') in ('recovered', 'unverified') and power_check.get('note'):
             summary += '\n' + power_check['note']
         warnings.extend(str(item) for item in (checks['performance'].get('warnings') or []) if item)

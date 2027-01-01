@@ -256,7 +256,7 @@ def _link_telemetry(identity=None, root_instance=None, telemetry=None):
         return telemetry
     try:
         import rail_telemetry
-        return rail_telemetry.snapshot(identity=identity, root_instance=root_instance)
+        return rail_telemetry.read_gpp9(identity=identity, root_instance=root_instance)
     except Exception as exc:
         return {'available': False, 'error': str(exc)}
 

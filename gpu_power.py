@@ -108,17 +108,11 @@ def classify_gpio(gpio):
     g9, g40 = gpio.get('gpio9'), gpio.get('gpio40')
     available = gpio.get('available') is True
 
-    def valid(value):
-        return (isinstance(value, int) and not isinstance(value, bool)
-                and bool(value & 0x80))
-
-    available = available and valid(g9) and valid(g40)
-    if not available:
+    states = (gpio_signed.pin_state(g9), gpio_signed.pin_state(g40))
+    if not available or 'unknown' in states:
         state = 'unknown'
-    elif (g9 & 0xC1) == 0x80 and (g40 & 0xC1) == 0x80:
-        state = 'low'
-    elif (g9 & 0xC1) == 0xC1 and (g40 & 0xC1) == 0xC1:
-        state = 'high'
+    elif states[0] == states[1]:
+        state = states[0]
     else:
         state = 'mixed'
     return {
@@ -167,10 +161,11 @@ def assess(identity, functions, display, gpio, security):
     if not blockers:
         warnings.append('GPIO 控制位读回不等于物理电源轨测量。')
 
-    values = (gpio.get('gpio9'), gpio.get('gpio40'))
     info = classify_gpio(gpio)
+    if info['state'] in ('unknown', 'mixed'):
+        blockers.append('GPIO 状态不确定，未允许关电。')
     low, high = info['low'], info['high']
-    return {'can_cut': not blockers, 'can_restore': bool(gpio.get('available') and
+    return {'can_cut': not blockers, 'can_restore': bool(info['state'] in ('low', 'high') and
             identity.get('target_root_identity') == 'CONFIRMED'),
             'mutations_performed': False, 'physical_rail': 'NOT_MEASURED',
             'selected_route': 'signed_inpoutx64' if gpio.get('available') else 'unavailable',
@@ -277,7 +272,7 @@ def preflight(record):
     except Exception as exc:
         gpio = {'available': False, 'error': str(exc)}
         info = classify_gpio(gpio)
-    if info['state'] == 'unknown':
+    if info['state'] in ('unknown', 'mixed'):
         blockers.append('GPIO9/40 控制字节不可用或状态未知：' + str(gpio.get('error') or '读数不完整'))
     try:
         import gpu_domain
@@ -292,16 +287,16 @@ def preflight(record):
 
 
 def _rail_telemetry(*, identity=None, root_instance=None):
-    """Read-only SO6110 TPNV/GPP9 link telemetry; never affects the operation."""
+    """Read-only SO6110 GPP9 link telemetry; never affects the operation."""
     try:
         import rail_telemetry
-        return rail_telemetry.snapshot(identity=identity, root_instance=root_instance)
+        return rail_telemetry.read_gpp9(identity=identity, root_instance=root_instance)
     except Exception as exc:
         return {'available': False, 'error': str(exc)}
 
 
 def _wait_link_down(identity=None):
-    """Bounded read-only wait for GPP9 link down before GPIO cut; diagnostic only."""
+    """An available observation must agree with the control path before cut."""
     try:
         import rail_telemetry
         return rail_telemetry.wait_link_down(identity=identity)
@@ -397,44 +392,100 @@ def diagnose():
     return _diagnose(persist=True)
 
 
+def _confirmed_link(link, up):
+    status = link.read_state()
+    key = 'link_up' if up else 'link_down'
+    expected_disable = not up
+    if (status.get('link_disable') is not expected_disable
+            or (status.get('link_status') or {}).get(key) is not True):
+        raise RuntimeError('GPP9 最终链路状态不符，已停止操作。')
+    return status
+
+
+def _check_up(result, link):
+    retry = result.get('width_retry')
+    if retry and (retry.get('poll_down') or {}).get('reached') is not True:
+        raise RuntimeError('GPP9 重试断链超时，保留恢复记录。')
+    if ((retry or result).get('poll_up') or {}).get('reached') is not True:
+        raise RuntimeError('GPP9 链路未恢复，保留恢复记录。')
+    state = _confirmed_link(link, True)
+    if not state['link_status'].get('width_code'):
+        raise RuntimeError('GPP9 恢复后的链路宽度无效，保留恢复记录。')
+    return state
+
+
+def _save_failure(kind, record, path, error):
+    try:
+        _save_record(kind, record, path)
+    except Exception as log_error:
+        error.add_note('保存失败记录时出错：' + str(log_error))
+        record['log_error'] = str(log_error)
+
+
+def _reassert_owner(session):
+    active = gpu_runtime._op_store().read() or {}
+    if (session.get('pending') is not True or not session.get('op_id')
+            or active.get('op_id') != session['op_id']
+            or active.get('action') != 'cut' or active.get('status') != 'completed'
+            or active.get('pending_restore') is not True or active.get('restore_stage')):
+        raise RuntimeError('没有匹配的已完成关电操作，禁止补拉。')
+    return session['op_id']
+
+
+def _prepare_cut(gpio_only, op_id, performance_baseline):
+    gate = gpu_runtime._firmware_gate()
+    if not gate.get('allowed'):
+        raise RuntimeError(gate.get('reason'))
+    report = _diagnose()
+    allowed = report['can_cut_gpio_only'] if gpio_only else report['can_cut']
+    reasons = report['gpio_only_blocking_reasons'] if gpio_only else report['blocking_reasons']
+    if not allowed:
+        raise RuntimeError('；'.join(reasons) or '当前状态不允许 Windows GPIO 关电。')
+    record = {'version': 2, 'operation': 'gpio-only-cut' if gpio_only else 'cut', 'status': 'preparing',
+              'time_utc': datetime.now(timezone.utc).isoformat(),
+              'driver': report['gpio'].get('driver'),
+              'identity': report['identity'], 'security': report['security'],
+              'pci_functions': report['pci_functions'], 'device_power': report.get('device_power'),
+              'physical_rail': 'NOT_MEASURED'}
+    if gpio_only:
+        session = gpu_domain.read_session()
+        if session.get('error'):
+            raise RuntimeError(session['error'])
+        op_id = _reassert_owner(session)
+        report['op_id'] = op_id
+        if classify_gpio(report.get('gpio'))['state'] != 'high':
+            raise RuntimeError('补拉要求两路 GPIO 均为高，已停止。')
+    elif report.get('gpio_low'):
+        raise RuntimeError('GPIO 已为低，未重复操作。')
+    if op_id:
+        record['op_id'] = str(op_id)
+    if performance_baseline is None and not gpio_only:
+        try:
+            import gpu_performance
+            performance_baseline = gpu_performance.capture_baseline()
+        except Exception as exc:
+            performance_baseline = {'available': False, 'error': str(exc)}
+    if performance_baseline is not None:
+        record['performance_baseline'] = performance_baseline
+    if report.get('rail_telemetry') is not None:
+        record['rail_telemetry'] = {'diagnose': report['rail_telemetry']}
+    path = _save_record('cut', record)
+    return report, record, path, op_id
+
+
 def cut(*, gpio_only=False, op_id=None, performance_baseline=None):
     import gpu_modes
     with gpu_modes.operation_lock(), _LOCK:
-        gate = gpu_runtime._firmware_gate()
-        if not gate.get('allowed'):
-            raise RuntimeError(gate.get('reason'))
-        report = _diagnose()
-        allowed = report['can_cut_gpio_only'] if gpio_only else report['can_cut']
-        reasons = report['gpio_only_blocking_reasons'] if gpio_only else report['blocking_reasons']
-        if not allowed:
-            raise RuntimeError('；'.join(reasons) or '当前状态不允许 Windows GPIO 关电。')
-        record = {'version': 2, 'operation': 'gpio-only-cut' if gpio_only else 'cut', 'status': 'preparing',
-                  'time_utc': datetime.now(timezone.utc).isoformat(),
-                  'driver': report['gpio'].get('driver'),
-                  'identity': report['identity'], 'security': report['security'],
-                  'pci_functions': report['pci_functions'], 'device_power': report.get('device_power'),
-                  'physical_rail': 'NOT_MEASURED'}
-        if gpio_only or report.get('gpio_low'):
-            session = gpu_domain.read_session()
-            if session.get('error'):
-                raise RuntimeError(session['error'])
-            if session.get('pending'):
-                op_id = session.get('op_id')
-        if op_id:
-            record['op_id'] = str(op_id)
-        if performance_baseline is None and not gpio_only:
-            try:
-                import gpu_performance
-                performance_baseline = gpu_performance.capture_baseline()
-            except Exception as exc:
-                performance_baseline = {'available': False, 'error': str(exc)}
-        if performance_baseline is not None:
-            record['performance_baseline'] = performance_baseline
-        if report.get('rail_telemetry') is not None:
-            record['rail_telemetry'] = {'diagnose': report['rail_telemetry']}
-        path = _save_record('cut', record)
+        try:
+            report, record, path, op_id = _prepare_cut(gpio_only, op_id, performance_baseline)
+        except Exception as exc:
+            # No link, PnP domain or GPIO writes have started in this phase.
+            error = RuntimeError(str(exc))
+            error.gpio_attempted = False
+            raise error from exc
         gpio_attempted, domain_changed, domain_restored = False, False, False
         link_disabled_by_us = False
+        link_safe = True
         try:
             domain = (gpu_domain.validate_gpio_only(report) if gpio_only
                       else gpu_domain.prepare(report, op_id=op_id))
@@ -453,18 +504,33 @@ def cut(*, gpio_only=False, op_id=None, performance_baseline=None):
             with _gpp9_link() as gpp9:
                 before_link = gpp9.read_state()
                 record['gpp9_link'] = {'before': before_link}
-                if not before_link['link_disable']:
-                    link_disabled_by_us = True
-                    record['gpp9_link']['cut_disable'] = gpp9.disable_link(timeout=0.5)
-                    record.setdefault('rail_telemetry', {})['link_wait'] = _wait_link_down(
-                        report.get('identity'))
-            _save_record('cut', record, path)
-            with gpio_signed.InpOutGpio() as gpio:
-                gpio_attempted = True
-                result = gpio.cut()
+                link_safe = False
+                result = gpp9.disable_link(timeout=0.5)
+                record['gpp9_link']['cut_disable'] = result
+                write = result.get('write') or {}
+                link_disabled_by_us = (write.get('link_disable') is True
+                                       and type(write.get('before')) is int
+                                       and not (write['before'] & gpio_signed.GPP9_LINK_DISABLE_BIT))
+                if (result.get('poll_down') or {}).get('reached') is not True:
+                    raise RuntimeError('GPP9 断链超时，未执行 GPIO 关电。')
+                wait = _wait_link_down(report.get('identity'))
+                record.setdefault('rail_telemetry', {})['link_wait'] = wait
+                if wait.get('available') is True:
+                    control = (wait.get('gpp9') or {}).get('link_control') or {}
+                    if (wait.get('timed_out') or wait.get('link_down') is not True
+                            or control.get('link_disable') is not True):
+                        raise RuntimeError('GPP9 遥测与断链状态不符，未执行 GPIO 关电。')
+                record['status'] = 'gpio_pending'
+                _save_record('cut', record, path)
+                gpu_domain.mark_power_phase(op_id, 'cutting')
+                with gpio_signed.InpOutGpio() as gpio:
+                    record['gpp9_link']['before_gpio'] = _confirmed_link(gpp9, False)
+                    gpio_attempted = True
+                    result = gpio.cut()
             record.setdefault('rail_telemetry', {})['after_cut'] = _rail_telemetry(identity=report.get('identity'))
             record.update(gpio=result, status='applied')
             _save_record('cut', record, path)
+            gpu_domain.mark_power_phase(op_id, 'off_confirmed')
         except Exception as exc:
             record.update(status='recovery_needed' if gpio_attempted else 'failed', error=str(exc))
             if getattr(exc, 'report', None):
@@ -476,21 +542,27 @@ def cut(*, gpio_only=False, op_id=None, performance_baseline=None):
                         rb_poll = gpp9.poll_link(expect_up=True, timeout=0.5)
                         record.setdefault('gpp9_link', {})['rollback'] = {
                             'release': rb_release, 'poll_up': rb_poll}
+                        if rb_poll.get('reached') is not True:
+                            raise RuntimeError('GPP9 回滚升链超时。')
+                        _confirmed_link(gpp9, True)
+                    link_safe = True
                 except Exception as link_rb_exc:
                     record.setdefault('gpp9_link', {})['rollback_error'] = str(link_rb_exc)
-            if not gpio_attempted and not gpio_only and domain_changed:
+            if not link_safe:
+                record['status'] = 'recovery_needed'
+            if not gpio_attempted and not gpio_only and domain_changed and link_safe:
                 try:
                     record['rollback'] = gpu_domain.restore()
                     domain_restored = True
                 except Exception as rollback:
                     record['rollback_error'] = str(rollback)
-            _save_record('cut', record, path)
             error = RuntimeError(str(exc) + ' 记录：' + str(path))
             error.gpio_attempted = gpio_attempted
             error.domain_changed = domain_changed or bool(getattr(exc, 'domain_changed', False))
             error.domain_restored = domain_restored or bool(getattr(exc, 'domain_restored', False))
             error.log_path = str(path)
             error.record = record
+            _save_failure('cut', record, path, error)
             raise error from exc
         text = ('Windows GPIO 关电完成。\n'
                 f'GPIO40：0x{result["before"][40]:02X} → 0x{result["after"][40]:02X}\n'
@@ -513,7 +585,7 @@ def cut_gpio_only():
     return cut(gpio_only=True)
 
 
-def has_pending_resume_session(*, session_path=None, boot_id_provider=None):
+def has_pending_resume_session(*, session_path=None, boot_id_provider=None, for_reassert=False):
     """Fast local-only check (no driver/MMIO IO) before resume reassertion."""
     path = Path(session_path or gpu_domain._controller.path)
     try:
@@ -523,6 +595,9 @@ def has_pending_resume_session(*, session_path=None, boot_id_provider=None):
     if (not isinstance(record, dict) or record.get('version') != 1
             or record.get('pending') is not True
             or record.get('root_stopped') is not True):
+        return False
+    if for_reassert and (record.get('power_phase') != 'off_confirmed'
+                         or record.get('status') != 'prepared' or not record.get('op_id')):
         return False
     saved_boot = record.get('boot_id')
     if not isinstance(saved_boot, str) or not saved_boot:
@@ -548,6 +623,8 @@ def read_gpio_state(*, session_path=None, boot_id_provider=None, gpio_provider=N
     return {
         'available': available,
         'has_session': has_session,
+        'can_reassert': bool(has_session and info['high'] and has_pending_resume_session(
+            session_path=session_path, boot_id_provider=boot_id_provider, for_reassert=True)),
         'gpio9': g9,
         'gpio40': g40,
         'gpio_state': info['state'],
@@ -610,7 +687,7 @@ def reassert_after_resume(*, session_path=None, boot_id_provider=None,
     if state == 'mixed':
         return {'action': 'error', 'reason': 'gpio_mixed',
                 'error': 'GPIO9/40 两路状态不一致，未自动写入。', 'gpio': gpio, 'gpio_state': state}
-    if not has_pending_resume_session(session_path=session_path,
+    if not has_pending_resume_session(session_path=session_path, for_reassert=True,
                                       boot_id_provider=boot_id_provider):
         return {'action': 'skipped', 'reason': 'no_pending_session', 'gpio': gpio, 'gpio_state': state}
     try:
@@ -632,7 +709,7 @@ def record_restore_checks(power, checks, failed_stage):
     _save_record('restore', record, Path(power['log_path']))
 
 
-def restore():
+def restore(*, expected_op_id=None):
     import gpu_modes
     with gpu_modes.operation_lock(), _LOCK:
         gate = gpu_runtime._firmware_gate()
@@ -641,12 +718,25 @@ def restore():
         target = gpu_domain.verify_restore_target()
         if not gpio_signed.supported(root_instance=target.get('root_instance') or ''):
             raise RuntimeError(gpio_signed.UNSUPPORTED)
+        active = gpu_runtime._op_store().read() or {}
+        if active and (active.get('action') != 'cut' or not active.get('op_id')):
+            raise RuntimeError('活动记录不属于有效的供电操作，未执行上电。')
+        op_id = expected_op_id or active.get('op_id') or target.get('op_id')
+        if ((active and active.get('op_id') != op_id)
+                or (target.get('has_pending') and target.get('op_id') != op_id)):
+            raise RuntimeError('供电域与关闭记录不属于同一轮操作，未修改硬件。')
+        if target.get('has_pending'):
+            gpu_domain.mark_power_phase(op_id, 'restoring')
+        problem = gpio_signed.backend_problem()
+        if problem:
+            raise RuntimeError(problem)
         current = gpio_signed.snapshot()
         info = classify_gpio(current)
         if current.get('available') is not True:
             raise RuntimeError('GPIO 驱动不可用：' + str(current.get('error') or '设备未打开'))
+        if info['state'] not in ('high', 'low'):
+            raise RuntimeError('GPIO 状态未知或不一致，禁止复位，请核对供电状态。')
         cut_record = _latest_cut()
-        op_id = target.get('op_id')
         record = {'version': 2, 'operation': 'restore', 'status': 'restoring',
                   'time_utc': datetime.now(timezone.utc).isoformat(), 'driver': current.get('driver'),
                   'cut_record': str(cut_record) if cut_record else None,
@@ -674,6 +764,7 @@ def restore():
             if info['state'] == 'high':
                 record.update(gpio=None, status='power_high_already')
             else:
+                gpu_domain.require_stopped_for_power(target)
                 with gpio_signed.InpOutGpio() as gpio:
                     result = gpio.restore()
                 record.update(gpio=result, status='power_high')
@@ -681,12 +772,17 @@ def restore():
                 state = gpp9.read_state()
                 state_link_disable = state.get('link_disable') is True
                 state_link_up = (state.get('link_status') or {}).get('link_up') is True
-                if (state_link_disable
-                        or result is not None
-                        or (target.get('has_pending') and not state_link_up)):
+                if state_link_disable or result is not None or not state_link_up:
+                    if result is None:
+                        gpu_domain.require_stopped_for_power(target)
                     link_res = gpp9.enable_link(
                         timeout=0.5, expected_width=expected_width, retry_degraded=True)
                     record['gpp9_link'] = link_res
+                    final = _check_up(link_res, gpp9)
+                    width = final['link_status'].get('width_code')
+                    if width and width < expected_width:
+                        record.setdefault('warnings', []).append(
+                            f'GPP9 链路仅为 ×{width}，预期 ×{expected_width}。')
                     cedr_warn = link_res.get('cedr_warning') if isinstance(link_res, dict) else None
                     if isinstance(cedr_warn, str) and cedr_warn:
                         record.setdefault('warnings', []).append(cedr_warn)
@@ -704,8 +800,9 @@ def restore():
             _save_record('restore', record, path)
         except Exception as exc:
             record.update(status='recovery_needed', error=str(exc))
-            _save_record('restore', record, path)
-            raise RuntimeError(str(exc) + ' 上电/恢复记录：' + str(path)) from exc
+            error = RuntimeError(str(exc) + ' 上电/恢复记录：' + str(path))
+            _save_failure('restore', record, path, error)
+            raise error from exc
         if result is None:
             text = 'GPIO 控制位已均为高，未重复执行供电序列。\n'
         else:

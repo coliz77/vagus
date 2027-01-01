@@ -110,7 +110,7 @@ class Controller:
         except (OSError, ValueError) as exc:
             raise RuntimeError('供电域恢复记录无法读取：' + str(exc)) from exc
         if (not isinstance(value, dict) or value.get('version') != 1 or
-                not isinstance(value.get('devices'), list)):
+                type(value.get('pending')) is not bool or not isinstance(value.get('devices'), list)):
             raise RuntimeError('供电域恢复记录格式不正确，未修改设备。')
         return value
 
@@ -123,7 +123,7 @@ class Controller:
         except Exception:
             return record
         gpio_high = (pins.get('available') is True and all(
-            isinstance(pins.get(name), int) and (pins[name] & 0xC1) == 0xC1
+            type(pins.get(name)) is int and 0 <= pins[name] < 0xFF and (pins[name] & 0xC1) == 0xC1
             for name in ('gpio9', 'gpio40')))
         if not gpio_high:
             return record
@@ -200,7 +200,7 @@ class Controller:
             raise RuntimeError('当前 GPP9 与恢复记录不一致，未恢复供电域设备。')
         pins = self.gpio_provider()
         if (pins.get('available') is not True or any(
-                not isinstance(pins.get(name), int) or pins[name] & 0xC1 != 0xC1
+                type(pins.get(name)) is not int or not 0 <= pins[name] < 0xFF or pins[name] & 0xC1 != 0xC1
                 for name in ('gpio9', 'gpio40'))):
             raise RuntimeError('请先完成 GPIO 上电并确认两个控制位均为高，再恢复供电域设备。')
         return identity
@@ -458,6 +458,8 @@ class Controller:
                           started_utc=_now(), devices=entries, warnings=warnings,
                           root_stopped=root_disabled, d3cold_confirmed=False,
                           unpowered_root_test=unpowered)
+            if self._production_devices and (not op_id or not record.get('boot_id')):
+                raise RuntimeError('缺少操作编号或启动会话，已停止供电域准备。')
             self._save(record)
             try:
                 for item in entries:
@@ -535,11 +537,23 @@ class Controller:
                         record.update(pending=False, status='rolled_back')
                     except Exception as rollback:
                         record.update(status='recovery_needed', restore_error=str(rollback))
-                self._save(record)
                 error = RuntimeError(str(exc) + ' 未执行 GPIO；供电域记录：' + str(self.path))
+                try:
+                    self._save(record)
+                except Exception as journal_error:
+                    error.add_note('供电域记录保存失败：' + str(journal_error))
                 error.domain_changed = True
                 error.domain_restored = record.get('pending') is False
                 raise error from exc
+
+    def mark_power_phase(self, op_id, phase):
+        with _LOCK:
+            record = self._load()
+            if (not record or record.get('pending') is not True
+                    or record.get('op_id') != op_id):
+                raise RuntimeError('供电域记录已变化，已停止操作。')
+            record['power_phase'] = phase
+            self._save(record)
 
     def validate_gpio_only(self, report):
         """Recheck an already-stopped domain without any PnP writes."""
@@ -568,13 +582,14 @@ class Controller:
             if any(not gpu_runtime._disabled(row) for row in gpu):
                 raise RuntimeError('请先关闭独显驱动；GPIO 关电不会替你停用驱动。')
             previous = self._load()
-            if (previous and previous.get('pending') and
-                    str(previous.get('root_instance', '')).upper() != root.upper()):
-                raise RuntimeError('供电域恢复记录与当前 GPP9 不一致，未执行 GPIO 关电。')
-            if not gpu and not (root_disabled and previous and previous.get('pending') is True
-                    and previous.get('root_stopped') is True
-                    and str(previous.get('root_instance', '')).upper() == root.upper()):
-                raise RuntimeError('未确认独显驱动已经停用，未执行 GPIO 关电。')
+            if (not root_disabled or not previous or previous.get('pending') is not True
+                    or previous.get('root_stopped') is not True
+                    or previous.get('status') != 'prepared'
+                    or previous.get('power_phase') != 'off_confirmed'
+                    or not previous.get('op_id') or previous['op_id'] != report.get('op_id')
+                    or not previous.get('boot_id') or previous['boot_id'] != self.boot_id_provider()
+                    or str(previous.get('root_instance', '')).upper() != root.upper()):
+                raise RuntimeError('未确认同一轮已关电且端口已停用的记录，禁止补拉。')
             if any(not gpu_runtime._disabled(row) for row in audio):
                 raise RuntimeError('NVIDIA 音频仍在运行，请先使用“关闭独显”完成停用。')
             return {**(previous or {}), 'root_stopped': root_disabled, 'gpio_only': True}
@@ -586,7 +601,7 @@ class Controller:
             if not record or not record.get('pending'):
                 return {'pending': False, 'status': 'idle', 'devices': [], 'warnings': []}
             self._restore_context(record)
-            record.update(status='restoring', restore_started_utc=_now())
+            record.update(status='restoring', power_phase='restoring', restore_started_utc=_now())
             self._save(record)
             try:
                 self._restore_devices(record, rediscover=True)
@@ -618,21 +633,29 @@ def read_session(path=None):
         return {'exists': False, 'pending': False, 'root_instance': None, 'error': None}
     except (OSError, ValueError) as exc:
         return {'exists': False, 'pending': False, 'root_instance': None, 'error': str(exc)}
-    if not isinstance(value, dict) or value.get('version') != 1 or not isinstance(value.get('devices'), list):
+    if (not isinstance(value, dict) or value.get('version') != 1
+            or type(value.get('pending')) is not bool or not isinstance(value.get('devices'), list)):
         return {'exists': True, 'pending': False, 'root_instance': None,
                 'error': '供电域恢复记录格式不正确。'}
     return {'exists': True, 'pending': value.get('pending') is True,
             'root_instance': value.get('root_instance'), 'op_id': value.get('op_id'), 'error': None}
 
 
+def mark_power_phase(op_id, phase):
+    _controller.mark_power_phase(op_id, phase)
+
+
 def verify_restore_target():
     """Verify this machine's unique GPP9 root and record ownership before power-on."""
     identity = device_identity.get_identity()
     root = _root(identity)
-    try:
-        record = _controller._load()
-    except RuntimeError:
-        raise
+    record = _controller._load()
+    if record and record.get('pending'):
+        if (not record.get('root_instance') or not record.get('op_id')
+                or not record.get('boot_id') or record.get('pending') is not True):
+            raise RuntimeError('供电域记录不完整，未执行恢复。')
+        if record['boot_id'] != _controller.boot_id_provider():
+            raise RuntimeError('供电域记录来自其他启动会话，未重放硬件操作。')
     if record and record.get('root_instance'):
         if str(record.get('root_instance')).upper() != root.upper():
             raise RuntimeError('当前 GPP9 与恢复记录不一致，未执行上电恢复。')
@@ -641,7 +664,33 @@ def verify_restore_target():
                 if not _controller._valid_record_device(item):
                     raise RuntimeError('恢复记录的硬件身份不匹配，未执行上电恢复。')
     return {'root_instance': root, 'has_pending': bool(record and record.get('pending')),
-            'op_id': (record or {}).get('op_id')}
+            'op_id': record.get('op_id') if record and record.get('pending') else None,
+            'identity': identity}
+
+
+def require_stopped_for_power(target):
+    # Recovery can tolerate an absent endpoint behind a stopped parent.
+    identity = target['identity']
+    root = _root(identity)
+    state = _controller._status(root)
+    stopped = gpu_runtime._disabled(state)
+    if not (stopped or gpu_runtime._healthy(state)):
+        raise RuntimeError('根端口状态未确认，禁止复位。')
+    tree = _controller.functions_provider(identity)
+    if tree.get('known') is not True:
+        raise RuntimeError('无法确认 GPP9 子设备状态。')
+    seen = set()
+    for row in tree.get('functions', []):
+        instance = str(row.get('instance_id', ''))
+        if not instance.upper().startswith('PCI\\'):
+            continue
+        kind = gpu_runtime.pci_identity(instance)
+        if kind not in (GPU, AUDIO) or kind in seen or not gpu_runtime._disabled(row):
+            raise RuntimeError('GPP9 下存在运行中或未确认的设备，禁止复位。')
+        seen.add(kind)
+    if not stopped and GPU not in seen and not target['has_pending']:
+        raise RuntimeError('缺少可信的停用或关电记录。')
+
 
 
 def snapshot():

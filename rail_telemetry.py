@@ -140,6 +140,10 @@ def _link_sample(read, backend):
         return {'available': False, 'read_only': True, 'backend': backend,
                 'error': 'GPP9 身份不匹配 ' + str(info.get('vendor_device')), 'gpp9': info}
     link = info['link_status']
+    if (link['raw'] == 0xFFFF or info['link_control']['raw'] == 0xFFFF
+            or info['link_capabilities']['raw'] == 0xFFFFFFFF):
+        return {'available': False, 'read_only': True, 'backend': backend,
+                'error': 'GPP9 配置读数无效', 'gpp9': info}
     return {'available': True, 'read_only': True, 'backend': backend, 'gpp9': info,
             'link_up': link['link_up'], 'link_down': link['link_down']}
 
@@ -179,6 +183,7 @@ def snapshot(identity=None, root_instance=None, reader=None):
         return result
     try:
         result['tpnv'] = decode_tpnv(read(TPNV_BASE, TPNV_SIZE))
+        result['tpnv_available'] = True
     except Exception as exc:
-        result.update(available=False, errors=['tpnv: ' + str(exc)])
+        result.update(tpnv_available=False, errors=['tpnv: ' + str(exc)])
     return result

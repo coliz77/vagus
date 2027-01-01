@@ -83,7 +83,7 @@
   const state = {
     page: 'overview',
     busy: new Set(),
-    prefs: { appearance: 'dark', language: 'auto', close_to_tray: true, auto_reassert_gpio: true, lighting_linked: false, poll_interval_s: 1.0 },
+    prefs: { appearance: 'dark', language: 'auto', close_to_tray: true, auto_reassert_gpio: false, lighting_linked: false, poll_interval_s: 1.0 },
     sysDark: true,
     sysLang: navigator.language || 'zh',
     autostart: false,
@@ -482,7 +482,9 @@
     onBtn.disabled = gpuBusy || !canRestore || (phase === 'on' && !state.gpu.record?.facts?.recovery_pending);
     offBtn.disabled = gpuBusy || !offCapable || phase === 'off_low' || phase === 'off_disabled';
     $('btn-gpu-gpio').classList.toggle('hidden', !cutSupported);
-    $('btn-gpu-gpio').disabled = !ready || !cutSupported || phase === 'on';
+    $('btn-gpu-gpio').disabled = !ready || !cutSupported || phase !== 'off_high'
+      || !state.gpu.gpio_state?.can_reassert || state.gpu.record?.active_op?.status !== 'completed'
+      || state.gpu.record?.active_op?.action !== 'cut';
     for (const id of ['auto-reassert-toggle', 'set-auto-reassert']) {
       const input = $(id);
       input.disabled = !cutSupported || gpuBusy;
@@ -610,9 +612,9 @@
     })[record?.active_op?.restore_stage];
     const meta = {
       on: pendingTitle ? ['dot-warn', pendingTitle, outputTitle] : ['dot-info', outputTitle, onSub],
-      off_low: ['dot-accent', '独显已关电', 'GPIO40/9 已拉低，供电已关闭'],
+      off_low: ['dot-accent', '独显 GPIO 已拉低', 'GPIO40/9 为低，未测量供电轨电压'],
       off_disabled: ['dot-accent', '独显已停用', '驱动已停用（未物理断电）'],
-      off_high: ['dot-warn', '独显已停用 · GPIO 为高', '点击“补拉 GPIO”关电'],
+      off_high: ['dot-warn', '独显已停用 · GPIO 为高', '请检查关电记录或恢复独显'],
       off_unknown: ['dot-warn', '独显已停用', 'GPIO 状态未读取'],
       recovery_blocked: ['dot-warn', '独显待恢复', '未修改当前设备状态'],
       missing: ['dot-muted', '独显未检测到', '总线中未找到设备'],
@@ -1601,7 +1603,8 @@
       const lines = (res.summary || '独显已恢复。').split('\n');
       const warnings = Array.isArray(res.warnings) ? res.warnings : [];
       const warn = warnings.length > 0 || lines.some(l => /未恢复|未运行|降级|异常|受限|不足|偏低/.test(l));
-      toast(lines[0], warn ? 'warn' : 'ok', warn ? 9000 : 5500);
+      const details = [...new Set([lines[0], ...warnings.filter(Boolean)])];
+      toast(details.join(' · '), warn ? 'warn' : 'ok', warn ? 12000 : 5500);
     } catch (e) {
       toast('恢复独显未完成：' + e.message, 'err', 5500);
     } finally {
@@ -2686,8 +2689,8 @@
         applyTheme(state.prefs.appearance || 'dark');
         applyLanguage(state.prefs.language || 'auto', state.sysLang);
         $('set-close-tray').checked = state.prefs.close_to_tray !== false;
-        $('set-auto-reassert').checked = state.prefs.auto_reassert_gpio !== false;
-        $('auto-reassert-toggle').checked = state.prefs.auto_reassert_gpio !== false;
+        $('set-auto-reassert').checked = state.prefs.auto_reassert_gpio === true;
+        $('auto-reassert-toggle').checked = state.prefs.auto_reassert_gpio === true;
         $('set-autostart').checked = state.autostart;
         const iv = [0.5, 1, 2].includes(Number(state.prefs.poll_interval_s)) ? Number(state.prefs.poll_interval_s) : 1;
         document.querySelectorAll('#poll-interval-seg .seg-btn').forEach(x => x.classList.toggle('active', Number(x.dataset.interval) === iv));

@@ -352,6 +352,7 @@ class CleanupTests(TestCase):
         disabled = snapshot(state='disabled')
         plan = self.make_switch(snapshot(), snapshot(), snapshot(), disabled, disabled, snapshot())
         self.power.cut.side_effect = RuntimeError('preparation')
+        self.power.cut.side_effect.gpio_attempted = False
         self.services.restore_op.return_value = {'success': False, 'summary': 'service error'}
         result = plan.execute(True, choices())
         self.assertTrue(result['recovery_needed'])
@@ -486,6 +487,7 @@ class CleanupTests(TestCase):
         plan = self.container_plan(snapshot(60), snapshot(60), snapshot(),
                                    dict(snapshot(), cut_supported=True))
         self.power.cut.side_effect = RuntimeError('root recovered')
+        self.power.cut.side_effect.gpio_attempted = False
         self.backend.restore_sample.return_value = 'stable'
         with patch.object(switch.time, 'sleep'):
             result = plan.execute(True, choices())
@@ -541,6 +543,14 @@ class RecoveryTests(TestCase):
         domain.validate_gpio_only.return_value = {}
         domain.restore.return_value = {}
         gpio = self.enterContext(patch.object(power, 'gpio_signed'))
+        store = self.enterContext(patch.object(power.gpu_runtime, '_op_store'))
+        store.return_value.read.return_value = dict(action='cut',status='completed',op_id='A',pending_restore=True)
+        gpio.backend_problem.return_value = ''
+        gpp = gpio.Gpp9LinkControl.return_value.__enter__.return_value
+        gpp.read_state.side_effect = [
+            dict(link_disable=False), dict(link_disable=True, link_status=dict(link_down=True)),
+            dict(link_disable=False, link_status=dict(link_up=True))]
+        gpp.disable_link.return_value = {'poll_down':{'reached':True}}
         gpio.snapshot.return_value = {'available': True}
         gpio.InpOutGpio.return_value.__enter__.return_value.cut.return_value = {
             'before': {40: 1, 9: 1}, 'after': {40: 0, 9: 0}}

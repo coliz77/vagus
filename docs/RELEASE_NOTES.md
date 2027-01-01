@@ -1,3 +1,21 @@
+# Unreleased update / 待发布更新
+
+## SO6110 dGPU switching and startup
+
+- GPP9 telemetry now uses aligned reads and rejects invalid samples. The GPU panel reports GPIO readback separately from power limits and link performance.
+- Before cutting power, Vagus checks that the link is down. If recovery is interrupted, it retains the recovery record. The low-level GPIO command line is read-only.
+- Automatic GPIO reassertion after wake defaults to off for new settings. Existing preferences are preserved. Both manual and automatic reassertion require a confirmed cut from the same boot and operation.
+- Vagus warns when a different installed copy owns the tray or the Windows logon task points elsewhere. To move installations, restore the dGPU in the old copy, exit via the tray, open the new copy and enable login startup there if needed.
+
+## SO6110 独显切换与启动
+
+- GPP9 遥测改用对齐读取，拒绝无效数据。独显面板区分 GPIO 引脚读回、功率上限和链路性能。
+- 关电前复核链路是否已断开，恢复中断时保留恢复记录。底层 GPIO 命令行改为只读。
+- 新配置默认关闭唤醒后自动补拉，已有偏好保持不变。自动和手动补拉都要求本次 Windows 启动期间存在同一轮已确认的关电记录。
+- 如果其他目录的 Vagus 正在托盘运行，或登录任务指向其他目录，程序会提示。迁移时请先在原程序中恢复独显，从托盘退出，再打开新目录中的程序，按需重新开启登录自启。
+
+---
+
 # Vagus v0.7.0-beta.1 (Public Beta / 首个公开测试版)
 
 English | [中文说明在下方](#vagus-v070-beta1-中文发布说明)

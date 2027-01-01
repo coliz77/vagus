@@ -239,7 +239,8 @@ class PhysicalReadTests(TestCase):
     @staticmethod
     def fake_mapping(region):
         mapped = object.__new__(gpio_signed.InpOutTransport)
-        mapped.handle, mapped._region, mapped._address = None, region, 0x1000
+        mapped.handle, mapped._region, mapped._address = None, region, 0x10000
+        mapped.section = None
         return mapped
 
     def test_only_exact_telemetry_requests_can_open_driver(self):
@@ -263,7 +264,13 @@ class PhysicalReadTests(TestCase):
                 return b'X' * size
 
             with patch.object(gpio_signed, 'InpOutTransport', return_value=mapped) as opened, \
-                    patch.object(gpio_signed.C, 'string_at', side_effect=read):
+                    patch.object(gpio_signed.C, 'string_at', side_effect=read), \
+                    patch.object(gpio_signed.C, 'c_uint32') as scalar:
+                def dword(address):
+                    data = read(address, 4)
+                    return Mock(value=gpio_signed.GPP9_VENDOR_DEVICE if address == start
+                                else int.from_bytes(data, 'little'))
+                scalar.from_address.side_effect = dword
                 data = gpio_signed.read_physical(base, length)
             opened.assert_called_once_with(region=region)
             self.assertEqual(len(data), length)
@@ -272,7 +279,8 @@ class PhysicalReadTests(TestCase):
                 self.assertEqual(data, b'X' * length)
             else:
                 self.assertEqual(reads, [(i, 4) for i in (0, 4, 0x54, 0x60, 0x64, 0x68, 0x70, 0x80)])
-                self.assertEqual(data.count(b'X'), 32)
+                self.assertEqual(data[:4], gpio_signed.GPP9_VENDOR_DEVICE.to_bytes(4,'little'))
+                self.assertEqual(data[4:].count(b'X'), 28)
                 self.assertEqual(data[8:0x54], bytes(0x54 - 8))
 
     def test_gpio_and_telemetry_are_separate(self):

@@ -185,7 +185,7 @@ class EcoPanel:
         except (ValueError, OSError):
             self.ui_preferences = {}
         self.close_to_tray = tk.BooleanVar(value=self.ui_preferences.get('close_to_tray', True) is not False)
-        self.auto_reassert_gpio = tk.BooleanVar(value=self.ui_preferences.get('auto_reassert_gpio', True) is not False)
+        self.auto_reassert_gpio = tk.BooleanVar(value=self.ui_preferences.get('auto_reassert_gpio', False) is True)
         self.appearance_var = tk.StringVar(
             value=self.ui_preferences.get('appearance')
             if self.ui_preferences.get('appearance') in ('system', 'light', 'dark') else 'system')
@@ -888,7 +888,7 @@ class EcoPanel:
     def _render_gpu_drawer(self):
         phase_labels = {
             'on': '状态：独显运行中（混合模式）',
-            'off_low': '状态：独显已关电（GPIO40/9 低）',
+            'off_low': '状态：GPIO40/9 为低（未测量供电轨电压）',
             'off_high': '状态：独显已停用 · GPIO 为高',
             'off_unknown': '状态：独显已停用（GPIO 未读取）',
             'missing': '状态：独显未枚举',
@@ -1502,7 +1502,8 @@ class EcoPanel:
             state='normal' if runtime_ready and action in ('cut', 'disable', 'release') and phase != 'off_low' else 'disabled',
             style='Selected.Pill.TButton' if phase == 'off_low' else 'Pill.TButton')
         self.gpu_gpio_btn.configure(
-            state='normal' if runtime_ready and cut_supported and phase != 'on' else 'disabled',
+            state='normal' if (runtime_ready and cut_supported and phase == 'off_high'
+                               and (self.gpu_record.get('gpio_state') or {}).get('can_reassert')) else 'disabled',
             style='Selected.Pill.TButton' if phase == 'off_high' else 'Quiet.TButton')
         self.auto_reassert_check.configure(state='normal' if cut_supported and not gpu_busy else 'disabled')
         self.gpu_svc_btn.configure(state='normal' if runtime_ready else 'disabled')

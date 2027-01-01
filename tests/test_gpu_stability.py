@@ -562,10 +562,13 @@ class PowerGpp9LinkTests(TestCase):
 
         def disable_link(timeout=0.5):
             events.append('disable_link')
-            return {'before': {'link_disable': False}, 'poll_down': {'reached': True}}
+            gpp9.read_state.return_value = {'link_disable': True, 'link_status': {'link_down': True}}
+            return {'before': {'link_disable': False}, 'poll_down': {'reached': True},
+                    'write': {'before': 64, 'after': 80, 'link_disable': True}}
 
         def set_link_disable(enable):
             events.append(('set_link_disable', enable))
+            gpp9.read_state.return_value = {'link_disable': enable, 'link_status': {'link_up': not enable}}
             return {'link_disable': enable}
 
         gpp9.disable_link.side_effect = disable_link
@@ -636,7 +639,10 @@ class PowerGpp9LinkTests(TestCase):
                 gpp9 = Mock()
                 gpp9.read_state.return_value = {
                     'link_disable': link_disable, 'link_status': {'link_up': link_up}}
+                gpp9.read_state.side_effect = [gpp9.read_state.return_value,
+                    {'link_disable':False, 'link_status':{'link_up':True, 'width_code':8}}]
                 gpp9.enable_link.side_effect = lambda **kw: (events.append('enable_link') or {
+                    'poll_up':{'reached':True},
                     'cedr_warning': 'CEDR警告' if name == 'normal_after_pon' else None})
                 gpio_cm = MagicMock()
                 gpio_cm.__enter__.return_value.restore.side_effect = lambda: (events.append('gpio_restore') or {
@@ -648,6 +654,8 @@ class PowerGpp9LinkTests(TestCase):
                 with patch.object(gpu_modes, 'operation_lock', nullcontext), \
                         patch.object(gpu_power.gpu_runtime, '_firmware_gate', return_value={'allowed': True}), \
                         patch.object(gpu_power, 'gpu_domain', domain), \
+                        patch.object(gpu_power.gpio_signed, 'backend_problem', return_value=''), \
+                        patch.object(gpu_power.gpu_runtime, '_op_store', return_value=Mock(read=lambda:None)), \
                         patch.object(gpu_power.gpio_signed, 'supported', return_value=True), \
                         patch.object(gpu_power.gpio_signed, 'snapshot', return_value={'available': True}), \
                         patch.object(gpu_power, 'classify_gpio', return_value={'state': gpio_state}), \

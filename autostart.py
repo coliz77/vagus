@@ -140,9 +140,18 @@ try {
         $isLegacy = $true
         $reportedName = $legacyName
     }
+    $mismatch = ''
+    if ($payload.action -eq 'snapshot' -and $null -ne $task -and
+        $state.owned -and $task.Enabled -and -not $state.same) {
+        $other = $task.Definition.Actions.Item(1)
+        $mismatch = '登录任务与本次启动不一致。任务程序：' + $other.Path +
+                    '，工作目录：' + $other.WorkingDirectory +
+                    '。在此开启自启可切换到当前目录：' + $payload.directory
+    }
     @{
         available = $true
         enabled = [bool]$active
+        error = $mismatch
         task_name = $reportedName
         legacy = [bool]$isLegacy
         warning = $warning
